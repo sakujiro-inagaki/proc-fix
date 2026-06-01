@@ -1,0 +1,49 @@
+// `Stdio` — how a single child stream (stdin / stdout / stderr) is
+// connected. Each of the three streams is configured independently on a
+// `Command`.
+//
+// Construct with the union constructors:
+//   * `Stdio::inherit()`         — share the parent's stream
+//   * `Stdio::pipe()`            — connect via a pipe; the parent gets an
+//                                  `IOHandle` on the spawned `Child`
+//   * `Stdio::null()`            — connect to `/dev/null`
+//   * `Stdio::file((path, app))` — redirect to `path`, truncating when
+//                                  `app` is false, appending when true
+//
+// Auto-generated predicates (`is_inherit`, `is_pipe`, `is_null`,
+// `is_file`) and extractors (`as_file`, ...) are available as usual.
+module Yaynu.Proc.Stdio;
+
+type Stdio = union {
+    inherit : (),
+    pipe : (),
+    null : (),
+    file : (String, Bool)
+};
+
+namespace Stdio {
+
+    // Action code passed to the C shim: 0 inherit, 1 pipe, 2 null, 3 file.
+    action_code : Stdio -> I64;
+    action_code = |s| match s {
+        inherit(_) => 0,
+        pipe(_) => 1,
+        null(_) => 2,
+        file(_) => 3
+    };
+
+    // File path for `file`, empty string otherwise.
+    path : Stdio -> String;
+    path = |s| match s {
+        file(t) => t.@0,
+        _ => ""
+    };
+
+    // Append flag for `file`, false otherwise.
+    append : Stdio -> Bool;
+    append = |s| match s {
+        file(t) => t.@1,
+        _ => false
+    };
+
+}

@@ -1,0 +1,100 @@
+// Signal constants and helpers.
+//
+// Numbers are exposed as plain `I64` values. The fixed POSIX signals
+// (SIGTERM, SIGKILL, ...) are the same on every platform proc-fix
+// targets and are given as literals; the platform-variant signals
+// (SIGCHLD, SIGUSR1, SIGUSR2) are resolved at build time through the C
+// shim so the host's actual number is used.
+//
+// Also provides the opt-in async-signal-safe SIGCHLD flag mechanism and
+// `ignore_sigpipe`, mirroring term-fix's SIGWINCH approach: the handler
+// only sets a flag; the caller drives reaping via `Child::try_wait`.
+module Yaynu.Proc.Signal;
+
+import Yaynu.Proc.Ffi;
+
+namespace Signal {
+
+    // ---- fixed signal numbers (same on Linux and macOS) ----
+
+    sighup : I64;
+    sighup = 1;
+
+    sigint : I64;
+    sigint = 2;
+
+    sigkill : I64;
+    sigkill = 9;
+
+    sigpipe : I64;
+    sigpipe = 13;
+
+    sigterm : I64;
+    sigterm = 15;
+
+    // ---- platform-variant signal numbers (resolved via the shim) ----
+
+    sigchld : I64;
+    sigchld = Ffi::sigchld.i64;
+
+    sigusr1 : I64;
+    sigusr1 = Ffi::sigusr1.i64;
+
+    sigusr2 : I64;
+    sigusr2 = Ffi::sigusr2.i64;
+
+    // ---- async-signal-safe SIGCHLD flag + SIGPIPE ----
+
+    // Install a SIGCHLD handler that only sets a global flag. Idempotent
+    // (re-registers the same handler). The library never reaps inside
+    // the handler; the caller observes `check_sigchld` and then reaps
+    // each child via `Child::try_wait`.
+    install_sigchld_handler : IO ();
+    install_sigchld_handler = (
+        let _ = *Ffi::install_sigchld_handler;
+        pure()
+    );
+
+    // Test-and-clear the SIGCHLD flag. Returns `true` if any SIGCHLD has
+    // been delivered since the previous call. Repeated deliveries
+    // coalesce into a single `true`.
+    check_sigchld : IO Bool;
+    check_sigchld = (
+        let v = *Ffi::check_sigchld_flag;
+        pure $ v.i64 != 0
+    );
+
+    // Set SIGPIPE to be ignored, so writing to a pipe whose reader has
+    // exited fails with `EPIPE` instead of terminating the process.
+    ignore_sigpipe : IO ();
+    ignore_sigpipe = Ffi::ignore_sigpipe;
+
+    // ---- name <-> number (debugging) ----
+
+    // (name, number) table for the signals proc-fix names.
+    _table : Array (String, I64);
+    _table = [
+        ("SIGHUP", sighup),
+        ("SIGINT", sigint),
+        ("SIGKILL", sigkill),
+        ("SIGPIPE", sigpipe),
+        ("SIGTERM", sigterm),
+        ("SIGCHLD", sigchld),
+        ("SIGUSR1", sigusr1),
+        ("SIGUSR2", sigusr2)
+    ];
+
+    // Resolve a signal name (e.g. "SIGTERM") to its number, or `none`.
+    name_to_number : String -> Option I64;
+    name_to_number = |name|
+        _table.to_iter.filter(|p| p.@0 == name).get_first.map(|p| p.@1);
+
+    // Readable name for a known signal number, or "SIG<n>" otherwise.
+    number_to_name : I64 -> String;
+    number_to_name = |num|
+        match _table.to_iter.filter(|p| p.@1 == num).get_first {
+            some(p) => p.@0,
+            none() => "SIG" + num.to_string
+        };
+
+}

@@ -1,0 +1,31 @@
+// Top-level facade for proc-fix.
+//
+//     import Yaynu.Proc;
+//
+// Brings the public submodules into scope:
+//
+//   * `Yaynu.Proc.Stdio`   — `Stdio` redirection modes
+//   * `Yaynu.Proc.Command` — `Command` builder, `EnvSetting`, `Output`,
+//                            and the `spawn` / `status` / `output`
+//                            execution entry points
+//   * `Yaynu.Proc.Child`   — `Child` handle, `ExitStatus`, waiting,
+//                            signal sending, `shutdown`
+//   * `Yaynu.Proc.Signal`  — signal constants, the async-signal-safe
+//                            SIGCHLD flag, `ignore_sigpipe`, name<->number
+//
+// `Yaynu.Proc.Ffi` and `Yaynu.Proc.Internal` are deliberately NOT
+// re-exported: they are raw libc + shim glue and the fd->IOHandle
+// bridge. External callers should never reach in directly.
+//
+// Type and function names are kept free of the "Yaynu" prefix. A future
+// standalone release can rename the namespace from `Yaynu.Proc` to plain
+// `Proc` via a single find-and-replace over `import` statements.
+module Yaynu.Proc;
+
+import Yaynu.Proc.Stdio;
+import Yaynu.Proc.Signal;
+import Yaynu.Proc.Child;
+import Yaynu.Proc.Command;
+
+version : String;
+version = "0.1.0";

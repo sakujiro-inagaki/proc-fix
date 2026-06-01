@@ -1,0 +1,126 @@
+// Internal FFI surface for the proc-fix C shim.
+//
+// Every `FFI_CALL(_IO)[...]` that talks to the shim lives here. Public
+// modules (`Yaynu.Proc.Command`, `Yaynu.Proc.Child`, `Yaynu.Proc.Signal`)
+// and the `Yaynu.Proc.Internal` bridge call the thin wrappers declared
+// below rather than invoking the shim directly. That narrows the unsafe
+// boundary and makes "no FFI outside Ffi" a one-line grep.
+//
+// The shim itself is in `c_src/proc_shim.c`. Every Fix wrapper name
+// matches the C function name verbatim (`fix_proc_*`) so the mapping is
+// obvious to a reader tracing a call through both layers.
+module Yaynu.Proc.Ffi;
+
+// ---- spawn ----------------------------------------------------------
+
+// `fix_proc_spawn(bufs, argc, envc, env_inherit, in_action, in_append,
+//                 out_action, out_append, err_action, err_append, out4)`
+//
+// `bufs` is one flat NUL-separated buffer: program, cwd, in_path,
+// out_path, err_path, then argc args, then envc "KEY=VAL" entries.
+// `out4` is a 4-element I64 array receiving [pid, stdin_fd, stdout_fd,
+// stderr_fd]. Returns 0 on success, -1 on failure with errno set. See
+// `c_src/proc_shim.c` for the layout. A single input buffer + single
+// output array keep the Fix-side marshalling to one borrow + one mutate.
+fix_proc_spawn : Ptr -> CInt -> CInt -> CInt
+    -> CInt -> CInt -> CInt -> CInt -> CInt -> CInt
+    -> Ptr -> IO CInt;
+fix_proc_spawn = |bufs, argc, envc, env_inherit,
+                  in_a, in_app, out_a, out_app, err_a, err_app, out4|
+    FFI_CALL_IO[CInt fix_proc_spawn(Ptr, CInt, CInt, CInt,
+                                    CInt, CInt, CInt, CInt, CInt, CInt,
+                                    Ptr),
+                bufs, argc, envc, env_inherit,
+                in_a, in_app, out_a, out_app, err_a, err_app, out4];
+
+// ---- waitpid / kill -------------------------------------------------
+
+// `flags`: 0 blocking, 1 WNOHANG. Writes raw status into the CInt slot
+// `status_out`. Returns 1 terminated, 0 still-running, -1 error.
+fix_proc_waitpid : I64 -> CInt -> Ptr -> IO CInt;
+fix_proc_waitpid = |pid, flags, status_out|
+    FFI_CALL_IO[CInt fix_proc_waitpid(I64, CInt, Ptr), pid, flags, status_out];
+
+fix_proc_kill : I64 -> CInt -> IO CInt;
+fix_proc_kill = |pid, sig|
+    FFI_CALL_IO[CInt fix_proc_kill(I64, CInt), pid, sig];
+
+// ---- raw-status decoding (pure: WIF* macro wrappers) ----------------
+
+fix_proc_wifexited : CInt -> CInt;
+fix_proc_wifexited = |s| FFI_CALL[CInt fix_proc_wifexited(CInt), s];
+
+fix_proc_wexitstatus : CInt -> CInt;
+fix_proc_wexitstatus = |s| FFI_CALL[CInt fix_proc_wexitstatus(CInt), s];
+
+fix_proc_wifsignaled : CInt -> CInt;
+fix_proc_wifsignaled = |s| FFI_CALL[CInt fix_proc_wifsignaled(CInt), s];
+
+fix_proc_wtermsig : CInt -> CInt;
+fix_proc_wtermsig = |s| FFI_CALL[CInt fix_proc_wtermsig(CInt), s];
+
+fix_proc_wcoredump : CInt -> CInt;
+fix_proc_wcoredump = |s| FFI_CALL[CInt fix_proc_wcoredump(CInt), s];
+
+fix_proc_wifstopped : CInt -> CInt;
+fix_proc_wifstopped = |s| FFI_CALL[CInt fix_proc_wifstopped(CInt), s];
+
+fix_proc_wstopsig : CInt -> CInt;
+fix_proc_wstopsig = |s| FFI_CALL[CInt fix_proc_wstopsig(CInt), s];
+
+// ---- SIGCHLD flag / SIGPIPE -----------------------------------------
+
+install_sigchld_handler : IO CInt;
+install_sigchld_handler = FFI_CALL_IO[CInt fix_proc_install_sigchld_handler()];
+
+check_sigchld_flag : IO CInt;
+check_sigchld_flag = FFI_CALL_IO[CInt fix_proc_check_sigchld_flag()];
+
+ignore_sigpipe : IO ();
+ignore_sigpipe = FFI_CALL_IO[() fix_proc_ignore_sigpipe()];
+
+// ---- fdopen / sleep -------------------------------------------------
+
+// Returns a FILE* (non-null on success) or NULL on failure.
+fix_proc_fdopen : CInt -> Ptr -> IO Ptr;
+fix_proc_fdopen = |fd, mode|
+    FFI_CALL_IO[Ptr fix_proc_fdopen(CInt, Ptr), fd, mode];
+
+fix_proc_sleep_ms : CInt -> IO ();
+fix_proc_sleep_ms = |ms| FFI_CALL_IO[() fix_proc_sleep_ms(CInt), ms];
+
+// ---- platform-variant signal constants ------------------------------
+//
+// These macros differ across platforms (e.g. SIGCHLD is 17 on Linux,
+// 20 on macOS), so they are resolved at build time via the shim rather
+// than hardcoded. They are pure (constant) reads, hence `FFI_CALL`.
+
+sigchld : CInt;
+sigchld = FFI_CALL[CInt fix_proc_SIGCHLD()];
+
+sigusr1 : CInt;
+sigusr1 = FFI_CALL[CInt fix_proc_SIGUSR1()];
+
+sigusr2 : CInt;
+sigusr2 = FFI_CALL[CInt fix_proc_SIGUSR2()];
+
+// ---- errno + strerror -----------------------------------------------
+
+last_errno : IO CInt;
+last_errno = FFI_CALL_IO[CInt fix_proc_last_errno()];
+
+strerror : CInt -> Ptr -> CSizeT -> IO ();
+strerror = |errnum, buf, buflen|
+    FFI_CALL_IO[() fix_proc_strerror(CInt, Ptr, CSizeT), errnum, buf, buflen];
+
+// Build the library's canonical error string:
+//   "proc: <op> (errno=<n>, <strerror>)"
+proc_error_string : String -> CInt -> IO String;
+proc_error_string = |op, errnum| (
+    let buf = Array::fill(256, 0_U8);
+    let (buf, _) = *buf.mutate_boxed_io(|buf_ptr|
+        strerror(errnum, buf_ptr, 256.c_size_t).bind(|_| pure $ 0.c_int)
+    );
+    let msg = String::_unsafe_from_c_str(buf);
+    pure $ "proc: " + op + " (errno=" + errnum.i64.to_string + ", " + msg + ")"
+);

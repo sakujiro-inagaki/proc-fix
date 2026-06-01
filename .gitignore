@@ -1,0 +1,9 @@
+.claude
+.fixlang
+build/
+target/
+a.out
+*.o
+*.out
+.DS_Store
+fixdeps.lock

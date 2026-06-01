@@ -1,0 +1,40 @@
+// Internal helpers shared across proc-fix: the fd -> IOHandle bridge and
+// the string-buffer marshalling used by `Command::spawn`.
+//
+// Not re-exported from the `Yaynu.Proc` facade.
+module Yaynu.Proc.Internal;
+
+import Yaynu.Proc.Ffi;
+
+namespace Internal {
+
+    // Bridge a raw file descriptor into an `Std::IO::IOHandle`, taking
+    // ownership of the fd (the resulting handle's `fclose` will close it).
+    // `mode` is the `fdopen` mode string, e.g. "r" for a readable pipe
+    // end and "w" for a writable one.
+    //
+    // io-fix does not currently expose a public fd->IOHandle constructor,
+    // so we go through the shim's `fdopen` + `Std::IO::IOHandle::from_file_ptr`.
+    fd_to_handle : I32 -> String -> IOFail IOHandle;
+    fd_to_handle = |fd, mode| (
+        let mode_bytes = mode.get_bytes;
+        let file_ptr = *mode_bytes.borrow_boxed_io(|m|
+            fix_proc_fdopen(fd.i64.c_int, m)
+        ).lift;
+        if file_ptr == nullptr {
+            let errnum = *Ffi::last_errno.lift;
+            let msg = *Ffi::proc_error_string("fdopen", errnum).lift;
+            throw $ msg
+        };
+        IOHandle::from_file_ptr(file_ptr).lift
+    );
+
+    // Concatenate the (NUL-terminated) byte images of each string into a
+    // single flat buffer. Because `String::get_bytes` includes the
+    // trailing NUL, the result is exactly the NUL-separated layout the
+    // shim's `nth_str` walks.
+    join_nul : Array String -> Array U8;
+    join_nul = |strs|
+        strs.to_iter.fold([], |s, acc| acc.append(s.get_bytes));
+
+}

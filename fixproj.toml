@@ -1,0 +1,43 @@
+[general]
+## Project name. This is a required field.
+name = "proc"
+
+## Project version (in semver). This is a required field.
+version = "0.1.0"
+
+## Fix version requirement.
+fix_version = "1.3.0"
+
+## Project license.
+license = "MIT"
+
+description = "POSIX child-process management for Fix (posix_spawn + waitpid), with io-fix IOHandle pipes. Linux/macOS only."
+
+[build]
+## Fix source files. Each new src/Yaynu/Proc/*.fix file must be added here.
+files = [
+    "src/Yaynu/Proc.fix",
+    "src/Yaynu/Proc/Ffi.fix",
+    "src/Yaynu/Proc/Internal.fix",
+    "src/Yaynu/Proc/Stdio.fix",
+    "src/Yaynu/Proc/Signal.fix",
+    "src/Yaynu/Proc/Child.fix",
+    "src/Yaynu/Proc/Command.fix",
+]
+
+## C shim object — produced by scripts/build_shim.sh during preliminary_commands.
+objects = ["build/proc_shim.o"]
+
+## Preliminary commands: compile the C shim to build/proc_shim.o.
+## proc-fix depends only on libc, so there is no pkg-config step and no
+## `fix.ld_flags=` emission.
+preliminary_commands = [["sh", "scripts/build_shim.sh"]]
+
+# Additional build options when running `fix test`.
+[build.test]
+files = ["tests/ProcTest.fix"]
+
+[[dependencies]]
+name = "io"
+version = "0.1.1"
+git = { url = "https://github.com/sakujiro-inagaki/io-fix.git" }

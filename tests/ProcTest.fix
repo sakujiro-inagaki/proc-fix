@@ -1,0 +1,350 @@
+// Test entry point for proc-fix.
+//
+// Unit tests (builder, ExitStatus, signal constants) and integration
+// tests (spawning real processes: echo, false, sh, cat, sleep, printf,
+// printenv, pwd) all run unconditionally — they depend only on POSIX
+// coreutils, which are present on every supported platform.
+//
+// Failures abort via `assert`; on success each check prints `PASS
+// <label>` to stderr for visibility.
+module Test;
+
+import Yaynu.Proc;
+import Yaynu.Proc.Stdio;
+import Yaynu.Proc.Command;
+import Yaynu.Proc.Child;
+import Yaynu.Proc.Signal;
+import Yaynu.Proc.Ffi; // internal: sleep helper for the SIGCHLD poll test
+
+import Yaynu.Io;
+import Yaynu.Io.ByteStream;
+
+// ---- harness ---------------------------------------------------------
+
+_log : String -> IO ();
+_log = |s| ( let u = debug_eprintln(s); pure(u) );
+
+check : String -> Bool -> IO ();
+check = |label, ok| (
+    assert(|_| "FAIL " + label, ok);;
+    _log("PASS " + label)
+);
+
+// Unwrap an IOFail in a test, aborting (with the error message) on failure.
+expect : String -> IOFail a -> IO a;
+expect = |label, m| (
+    let r = *m.to_result;
+    match r {
+        ok(x) => pure $ x,
+        err(e) => (
+            assert(|_| "FAIL " + label + ": " + e, false);;
+            pure $ undefined("unreachable after assert")
+        )
+    }
+);
+
+// Decode captured bytes (assumed text, no embedded NUL) to a String.
+_text : Array U8 -> String;
+_text = |bytes| String::_unsafe_from_c_str(bytes.push_back(0_U8));
+
+// ---- 3.4: Command builder ------------------------------------------
+
+test_builder : IO ();
+test_builder = (
+    let c = Command::make("echo");
+    check("make: program", c.@program == "echo");;
+    check("make: args empty", c.@args.@size == 0);;
+    check("make: env inherit", c.@env.EnvSetting::inherit_flag == 1);;
+    check("make: env no pairs", c.@env.EnvSetting::pairs.@size == 0);;
+    check("make: cwd none", c.@cwd.is_none);;
+    check("make: stdin inherit", c.@stdin.Stdio::action_code == 0);;
+    check("make: stdout inherit", c.@stdout.Stdio::action_code == 0);;
+    check("make: stderr inherit", c.@stderr.Stdio::action_code == 0);;
+
+    let c2 = Command::make("sh").with_args(["-c", "exit 42"]);
+    check("with_args: order", c2.@args == ["-c", "exit 42"]);;
+    check("with_args: program unchanged", c2.@program == "sh");;
+
+    let c3 = Command::make("x").with_arg("a").with_arg("hello");
+    check("with_arg: append", c3.@args == ["a", "hello"]);;
+
+    let c4 = Command::make("x").with_stdout(Stdio::pipe());
+    check("override: stdout pipe", c4.@stdout.Stdio::action_code == 1);;
+    check("override: stdin unchanged", c4.@stdin.Stdio::action_code == 0);;
+    check("override: stderr unchanged", c4.@stderr.Stdio::action_code == 0);;
+
+    let c5 = Command::make("x").with_stdout(Stdio::file(("/tmp/out.log", true)));
+    check("file: path carried", c5.@stdout.Stdio::path == "/tmp/out.log");;
+    check("file: append carried", c5.@stdout.Stdio::append);;
+    pure()
+);
+
+// ---- 4.4: ExitStatus -----------------------------------------------
+
+test_exit_status : IO ();
+test_exit_status = (
+    let s0 = ExitStatus::exited(0);
+    check("exited(0): is_success", ExitStatus::is_success(s0));;
+    check("exited(0): code", ExitStatus::code(s0) == some(0));;
+    check("exited(0): to_string", s0.to_string == "exit code 0");;
+
+    let s1 = ExitStatus::exited(1);
+    check("exited(1): not success", not(ExitStatus::is_success(s1)));;
+    check("exited(1): code", ExitStatus::code(s1) == some(1));;
+
+    let ss = ExitStatus::signaled((15, false));
+    check("signaled: code none", ExitStatus::code(ss) == none());;
+    check("signaled: not success", not(ExitStatus::is_success(ss)));;
+    check("signaled: to_string mentions SIGTERM", ss.to_string == "killed by SIGTERM");;
+    pure()
+);
+
+// ---- 10.x: Signal constants and name<->number ----------------------
+
+test_signals : IO ();
+test_signals = (
+    check("sighup == 1", Signal::sighup == 1);;
+    check("sigint == 2", Signal::sigint == 2);;
+    check("sigkill == 9", Signal::sigkill == 9);;
+    check("sigpipe == 13", Signal::sigpipe == 13);;
+    check("sigterm == 15", Signal::sigterm == 15);;
+    check("sigchld is 17 (Linux) or 20 (macOS)",
+          Signal::sigchld == 17 || Signal::sigchld == 20);;
+    check("name_to_number SIGTERM", Signal::name_to_number("SIGTERM") == some(15));;
+    check("name_to_number unknown", Signal::name_to_number("SIGNOTREAL") == none());;
+    check("number_to_name 9", Signal::number_to_name(9) == "SIGKILL");;
+    pure()
+);
+
+// ---- 5.5: status -> exit codes -------------------------------------
+
+test_status : IO ();
+test_status = (
+    let s = *expect("echo.status",
+        Command::make("echo").with_arg("hi").with_stdout(Stdio::null()).status);
+    check("echo exits 0", ExitStatus::is_success(s));;
+
+    let s = *expect("false.status", Command::make("false").status);
+    check("false code is some(1)", ExitStatus::code(s) == some(1));;
+
+    let s = *expect("sh exit 42",
+        Command::make("sh").with_args(["-c", "exit 42"]).status);
+    check("sh -c 'exit 42' code is some(42)", ExitStatus::code(s) == some(42));;
+    pure()
+);
+
+// ---- 5.x: spawn failure for a missing program ----------------------
+
+test_spawn_missing : IO ();
+test_spawn_missing = (
+    let r = *Command::make("this-program-does-not-exist-xyz").status.to_result;
+    check("missing program -> IOFail", r.is_err);;
+    pure()
+);
+
+// ---- 7.5: output captures stdout, and stdin pipe round-trip --------
+
+test_output : IO ();
+test_output = (
+    let out = *expect("echo.output",
+        Command::make("echo").with_arg("hello").output);
+    check("echo.output stdout == \"hello\\n\"", _text(out.@stdout) == "hello\n");;
+    check("echo.output status success", ExitStatus::is_success(out.@status));;
+    pure()
+);
+
+test_stdin_pipe : IO ();
+test_stdin_pipe = (
+    let child = *expect("cat.spawn", Command::make("cat")
+        .with_stdin(Stdio::pipe())
+        .with_stdout(Stdio::pipe())
+        .spawn);
+    check("cat: pid positive", child.Child::pid > 0);;
+    let (in_h, child) = child.take_stdin;
+    check("cat: stdin handle present", in_h.is_some);;
+    let (in_h2, child) = child.take_stdin;
+    check("cat: second take_stdin is none", in_h2.is_none);;
+    let (out_h, child) = child.take_stdout;
+
+    // Write to stdin and close it so cat sees EOF.
+    let _ = *expect("cat: write+close stdin", match in_h {
+        some(h) => (
+            ByteStream::write_bytes("ping\n".get_bytes.pop_back, h);;
+            Std::IO::close_file(h).lift
+        ),
+        none() => throw $ "no stdin handle"
+    });
+    let bytes = *expect("cat: read stdout", match out_h {
+        some(h) => (
+            let bs = *Io::read_to_end(1024, h);
+            let _ = *Std::IO::close_file(h).lift;
+            pure $ bs
+        ),
+        none() => throw $ "no stdout handle"
+    });
+    check("cat echoes \"ping\\n\"", _text(bytes) == "ping\n");;
+    let st = *expect("cat.wait", child.Child::wait);
+    check("cat exits success", ExitStatus::is_success(st));;
+    pure()
+);
+
+// ---- 8.3: timed waits ----------------------------------------------
+
+test_wait_timeout : IO ();
+test_wait_timeout = (
+    let child = *expect("sleep.spawn", Command::make("sleep").with_arg("10").spawn);
+    let (opt, child) = *expect("sleep.wait_timeout", child.wait_timeout(100));
+    check("sleep 10 + wait_timeout(100) is none", opt.is_none);;
+    // cleanup
+    let _ = *expect("sleep.kill", child.Child::kill);
+    let _ = *expect("sleep.reap", child.Child::wait);
+
+    let child2 = *expect("true.spawn", Command::make("true").spawn);
+    let (opt2, _child2) = *expect("true.wait_timeout", child2.wait_timeout(2000));
+    check("quick process + wait_timeout is some", opt2.is_some);;
+    pure()
+);
+
+// ---- 9.3 / 9.4: kill, shutdown, no zombies -------------------------
+
+test_kill : IO ();
+test_kill = (
+    let child = *expect("kill: sleep.spawn", Command::make("sleep").with_arg("10").spawn);
+    let _ = *expect("kill: send SIGKILL", child.Child::kill);
+    let st = *expect("kill: reap", child.Child::wait);
+    let killed = match st { signaled(t) => t.@0 == 9, _ => false };
+    check("kill: wait returns signaled SIGKILL", killed);;
+    pure()
+);
+
+test_shutdown_prompt : IO ();
+test_shutdown_prompt = (
+    // sleep dies on the default SIGTERM disposition.
+    let child = *expect("shutdown: sleep.spawn", Command::make("sleep").with_arg("10").spawn);
+    let st = *expect("shutdown(500)", child.Child::shutdown(500));
+    let by_term = match st { signaled(t) => t.@0 == 15, _ => false };
+    check("shutdown: prompt exit via SIGTERM", by_term);;
+    pure()
+);
+
+test_shutdown_stubborn : IO ();
+test_shutdown_stubborn = (
+    // Ignore SIGTERM, so shutdown must escalate to SIGKILL.
+    let child = *expect("shutdown: stubborn.spawn",
+        Command::make("sh").with_args(["-c", "trap '' TERM; sleep 10"]).spawn);
+    // Give the child time to install its TERM trap; otherwise SIGTERM
+    // races ahead of the trap and kills it before it is ignored.
+    Ffi::fix_proc_sleep_ms(300.c_int);;
+    let st = *expect("shutdown(200)", child.Child::shutdown(200));
+    let by_kill = match st { signaled(t) => t.@0 == 9, _ => false };
+    check("shutdown: stubborn force-killed via SIGKILL", by_kill);;
+    pure()
+);
+
+// ---- 10.4: SIGCHLD flag --------------------------------------------
+
+test_sigchld : IO ();
+test_sigchld = (
+    Signal::install_sigchld_handler;;
+    let _ = *Signal::check_sigchld; // clear any pending flag
+    let child = *expect("sigchld: spawn", Command::make("sleep").with_arg("0").spawn);
+    // Poll up to ~500ms for the handler to set the flag.
+    let raised = *loop_m(0, |i|
+        if i >= 50 { break_m $ false };
+        let f = *Signal::check_sigchld;
+        if f { break_m $ true };
+        Ffi::fix_proc_sleep_ms(10.c_int);;
+        continue_m $ i + 1
+    );
+    check("SIGCHLD flag raised on child exit", raised);;
+    let _ = *expect("sigchld: reap", child.Child::wait);
+    let again = *Signal::check_sigchld;
+    check("SIGCHLD flag clears after observation", not(again));;
+    pure()
+);
+
+// ---- 11.1: environment ---------------------------------------------
+
+test_env : IO ();
+test_env = (
+    // inherit_with: added variable visible.
+    let out = *expect("env.inherit_with",
+        Command::make("printenv").with_arg("PROCFIX_FOO").with_env("PROCFIX_FOO", "bar").output);
+    check("with_env adds PROCFIX_FOO=bar", _text(out.@stdout) == "bar\n");;
+
+    // clear: the child's environment is exactly the given pairs and
+    // nothing inherited. `env` prints the environment verbatim (unlike a
+    // shell, which synthesizes a default PATH), so the whole output is
+    // the single cleared variable.
+    let out = *expect("env.clear",
+        Command::make("env")
+            .with_env_setting(EnvSetting::clear([("PROCFIX_A", "1")])).output);
+    check("clear yields only PROCFIX_A=1", _text(out.@stdout) == "PROCFIX_A=1\n");;
+    pure()
+);
+
+// ---- 11.2: working directory ---------------------------------------
+
+test_cwd : IO ();
+test_cwd = (
+    let out = *expect("cwd.pwd", Command::make("pwd").with_cwd("/tmp").output);
+    let s = _text(out.@stdout);
+    // macOS resolves /tmp -> /private/tmp physically; accept either.
+    check("pwd in /tmp", s == "/tmp\n" || s == "/private/tmp\n");;
+    pure()
+);
+
+// ---- 11.3: file redirection (truncate / append) --------------------
+
+_read_file : String -> IOFail String;
+_read_file = |path| (
+    let out = *Command::make("cat").with_arg(path).output;
+    pure $ _text(out.@stdout)
+);
+
+test_file_redirect : IO ();
+test_file_redirect = (
+    let path = "/tmp/proc_fix_redirect_test.txt";
+    let _ = *expect("file: write abc (truncate)",
+        Command::make("printf").with_args(["%s", "abc"])
+            .with_stdout(Stdio::file((path, false))).status);
+    let c1 = *expect("file: read after truncate", _read_file(path));
+    check("file truncate wrote \"abc\"", c1 == "abc");;
+
+    let _ = *expect("file: write def (append)",
+        Command::make("printf").with_args(["%s", "def"])
+            .with_stdout(Stdio::file((path, true))).status);
+    let c2 = *expect("file: read after append", _read_file(path));
+    check("file append produced \"abcdef\"", c2 == "abcdef");;
+
+    let _ = *expect("file: write xyz (truncate again)",
+        Command::make("printf").with_args(["%s", "xyz"])
+            .with_stdout(Stdio::file((path, false))).status);
+    let c3 = *expect("file: read after re-truncate", _read_file(path));
+    check("file re-truncate wrote \"xyz\"", c3 == "xyz");;
+    pure()
+);
+
+// ---- entry point ----------------------------------------------------
+
+test : IO ();
+test = (
+    // Pure / unit tests.
+    test_builder;;
+    test_exit_status;;
+    test_signals;;
+    // Integration tests (spawn real processes).
+    test_status;;
+    test_spawn_missing;;
+    test_output;;
+    test_stdin_pipe;;
+    test_wait_timeout;;
+    test_kill;;
+    test_shutdown_prompt;;
+    test_shutdown_stubborn;;
+    test_sigchld;;
+    test_env;;
+    test_cwd;;
+    test_file_redirect;;
+    _log("ALL TESTS PASSED")
+);

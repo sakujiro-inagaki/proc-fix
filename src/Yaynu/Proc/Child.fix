@@ -1,0 +1,186 @@
+// `Child` — a handle to a spawned process — and `ExitStatus`.
+//
+// A `Child` owns the process's pid plus, for any stream configured as a
+// pipe, the parent-side `IOHandle`. Every code path that observes the
+// child's termination (`wait`, `try_wait`, `wait_timeout`, and the
+// `Command`-level `status` / `output` / and `Child::shutdown`) reaps the
+// process via `waitpid` so no zombie remains.
+module Yaynu.Proc.Child;
+
+import Yaynu.Proc.Ffi;
+import Yaynu.Proc.Signal;
+
+// Decoded result of `waitpid`.
+type ExitStatus = union {
+    exited : I64,           // normal exit with this code
+    signaled : (I64, Bool), // terminated by signal; (signal, core_dumped)
+    stopped : I64,          // stopped by this signal
+    unknown : I64           // could not classify; raw status
+};
+
+namespace ExitStatus {
+
+    // Decode a raw `waitpid` status into an `ExitStatus`.
+    decode : CInt -> ExitStatus;
+    decode = |raw| (
+        if Ffi::fix_proc_wifexited(raw).i64 != 0 {
+            ExitStatus::exited(Ffi::fix_proc_wexitstatus(raw).i64)
+        } else if Ffi::fix_proc_wifsignaled(raw).i64 != 0 {
+            ExitStatus::signaled((
+                Ffi::fix_proc_wtermsig(raw).i64,
+                Ffi::fix_proc_wcoredump(raw).i64 != 0
+            ))
+        } else if Ffi::fix_proc_wifstopped(raw).i64 != 0 {
+            ExitStatus::stopped(Ffi::fix_proc_wstopsig(raw).i64)
+        } else {
+            ExitStatus::unknown(raw.i64)
+        }
+    );
+
+    // True only for a normal exit with code 0.
+    is_success : ExitStatus -> Bool;
+    is_success = |s| match s {
+        exited(c) => c == 0,
+        _ => false
+    };
+
+    // `some(code)` for a normal exit, `none()` otherwise.
+    code : ExitStatus -> Option I64;
+    code = |s| match s {
+        exited(c) => some(c),
+        _ => none()
+    };
+
+}
+
+// Human-readable rendering, e.g. "exit code 0", "killed by SIGTERM".
+impl ExitStatus : ToString {
+    to_string = |s| match s {
+        exited(c) => "exit code " + c.to_string,
+        signaled(t) => (
+            let (sig, core) = t;
+            "killed by " + Signal::number_to_name(sig)
+                + (if core { " (core dumped)" } else { "" })
+        ),
+        stopped(sig) => "stopped by " + Signal::number_to_name(sig),
+        unknown(raw) => "unknown status " + raw.to_string
+    };
+}
+
+// A spawned child process.
+type Child = box struct {
+    pid : I64,
+    stdin : Option IOHandle,
+    stdout : Option IOHandle,
+    stderr : Option IOHandle
+};
+
+namespace Child {
+
+    // The child's process id.
+    pid : Child -> I64;
+    pid = |c| c.@pid;
+
+    // ---- stdio handle extraction (single-take ownership transfer) ----
+
+    take_stdin : Child -> (Option IOHandle, Child);
+    take_stdin = |c| (c.@stdin, c.set_stdin(none()));
+
+    take_stdout : Child -> (Option IOHandle, Child);
+    take_stdout = |c| (c.@stdout, c.set_stdout(none()));
+
+    take_stderr : Child -> (Option IOHandle, Child);
+    take_stderr = |c| (c.@stderr, c.set_stderr(none()));
+
+    // ---- waiting ----
+
+    // Block until the process terminates, reap it, return its status.
+    wait : Child -> IOFail ExitStatus;
+    wait = |c| (
+        let status_arr = Array::fill(1, 0.c_int);
+        let (status_arr, rc) = *status_arr.mutate_boxed_io(|sp|
+            Ffi::fix_proc_waitpid(c.@pid, 0.c_int, sp)
+        ).lift;
+        if rc.i64 < 0 {
+            let errnum = *Ffi::last_errno.lift;
+            throw $ *Ffi::proc_error_string("waitpid " + c.@pid.to_string, errnum).lift
+        };
+        pure $ ExitStatus::decode(status_arr.@(0))
+    );
+
+    // Non-blocking wait. `(none(), child)` if still running; otherwise
+    // `(some(status), child)` with the process reaped.
+    try_wait : Child -> IOFail (Option ExitStatus, Child);
+    try_wait = |c| (
+        let status_arr = Array::fill(1, 0.c_int);
+        let (status_arr, rc) = *status_arr.mutate_boxed_io(|sp|
+            Ffi::fix_proc_waitpid(c.@pid, 1.c_int, sp)
+        ).lift;
+        if rc.i64 < 0 {
+            let errnum = *Ffi::last_errno.lift;
+            throw $ *Ffi::proc_error_string("waitpid(WNOHANG) " + c.@pid.to_string, errnum).lift
+        };
+        if rc.i64 == 0 {
+            pure $ (none(), c)
+        };
+        pure $ (some(ExitStatus::decode(status_arr.@(0))), c)
+    );
+
+    // Poll for up to `ms` milliseconds. Reaps and returns `some(status)`
+    // if the child exits in time; `none()` (process left running) if the
+    // timeout elapses first.
+    wait_timeout : I64 -> Child -> IOFail (Option ExitStatus, Child);
+    wait_timeout = |ms, c| (
+        let granularity = 10; // poll interval in ms
+        loop_m((ms, c), |state|
+            let (remaining, c) = state;
+            let (opt, c) = *try_wait(c);
+            match opt {
+                some(s) => break_m $ (some(s), c),
+                none() => (
+                    if remaining <= 0 { break_m $ (none(), c) };
+                    let nap = if remaining < granularity { remaining } else { granularity };
+                    let _ = *Ffi::fix_proc_sleep_ms(nap.c_int).lift;
+                    continue_m $ (remaining - nap, c)
+                )
+            }
+        )
+    );
+
+    // ---- signals ----
+
+    // Send signal number `sig` to the child.
+    signal : I64 -> Child -> IOFail ();
+    signal = |sig, c| (
+        let rc = *Ffi::fix_proc_kill(c.@pid, sig.c_int).lift;
+        if rc.i64 != 0 {
+            let errnum = *Ffi::last_errno.lift;
+            throw $ *Ffi::proc_error_string("kill " + c.@pid.to_string, errnum).lift
+        };
+        pure()
+    );
+
+    // SIGKILL.
+    kill : Child -> IOFail ();
+    kill = |c| signal(Signal::sigkill, c);
+
+    // SIGTERM.
+    terminate : Child -> IOFail ();
+    terminate = |c| signal(Signal::sigterm, c);
+
+    // Graceful shutdown: SIGTERM, wait up to `timeout_ms`, then SIGKILL
+    // and a blocking wait if it has not exited. Returns the final status.
+    shutdown : I64 -> Child -> IOFail ExitStatus;
+    shutdown = |timeout_ms, c| (
+        let _ = *terminate(c);
+        let (opt, c) = *wait_timeout(timeout_ms, c);
+        match opt {
+            some(s) => pure $ s,
+            none() => (
+                let _ = *kill(c);
+                wait(c)
+            )
+        }
+    );
+
+}

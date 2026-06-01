@@ -1,0 +1,10 @@
+proj_file_hash = "8124c49a7e15f5bf5039681ab1e371e6"
+
+[[dependencies]]
+name = "io"
+version = "0.1.1"
+path = ".fixlang/deps/io_0.1.1"
+
+[dependencies.git]
+repo = "https://github.com/sakujiro-inagaki/io-fix.git"
+rev = "d58f6dc8fcc823cc3cc733433067eff5b8d10321"

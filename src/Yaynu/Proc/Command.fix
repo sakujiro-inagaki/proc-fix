@@ -1,0 +1,219 @@
+// `Command` — the builder describing a child process — plus the three
+// execution entry points `spawn` / `status` / `output`, the `EnvSetting`
+// environment model, and the `Output` capture result.
+module Yaynu.Proc.Command;
+
+import Yaynu.Proc.Stdio;
+import Yaynu.Proc.Child;
+import Yaynu.Proc.Ffi;
+import Yaynu.Proc.Internal;
+
+import Yaynu.Io;
+import Yaynu.Io.ByteStream;
+
+// How the child's environment is built.
+type EnvSetting = union {
+    inherit : (),                        // use the parent environment
+    inherit_with : Array (String, String), // parent env plus/overridden by pairs
+    clear : Array (String, String)       // only these pairs, nothing inherited
+};
+
+namespace EnvSetting {
+
+    // Key/value pairs carried by this setting (empty for `inherit`).
+    pairs : EnvSetting -> Array (String, String);
+    pairs = |e| match e {
+        inherit(_) => [],
+        inherit_with(ps) => ps,
+        clear(ps) => ps
+    };
+
+    // 1 if the parent environment is inherited as a base, 0 for `clear`.
+    inherit_flag : EnvSetting -> I64;
+    inherit_flag = |e| match e {
+        clear(_) => 0,
+        _ => 1
+    };
+
+    // Add a single variable, preserving the inherit-vs-clear base.
+    add : (String, String) -> EnvSetting -> EnvSetting;
+    add = |kv, e| match e {
+        inherit(_) => EnvSetting::inherit_with([kv]),
+        inherit_with(ps) => EnvSetting::inherit_with(ps.push_back(kv)),
+        clear(ps) => EnvSetting::clear(ps.push_back(kv))
+    };
+
+}
+
+// A described child process. Build with `Command::make` plus the
+// `with_*` functions; nothing runs until `spawn` / `status` / `output`.
+type Command = box struct {
+    program : String,
+    args : Array String,
+    env : EnvSetting,
+    cwd : Option String,
+    stdin : Stdio,
+    stdout : Stdio,
+    stderr : Stdio
+};
+
+// Result of running a command to completion with captured output.
+type Output = struct {
+    status : ExitStatus,
+    stdout : Array U8,
+    stderr : Array U8
+};
+
+namespace Command {
+
+    // Maximum bytes captured per stream by `output` (64 MiB).
+    _max_capture : I64;
+    _max_capture = 64 * 1024 * 1024;
+
+    // A command for `program` with empty args, inherited environment,
+    // no cwd override, and `inherit` for all three streams.
+    make : String -> Command;
+    make = |program| Command {
+        program : program,
+        args : [],
+        env : EnvSetting::inherit(),
+        cwd : none(),
+        stdin : Stdio::inherit(),
+        stdout : Stdio::inherit(),
+        stderr : Stdio::inherit()
+    };
+
+    // ---- builders (each returns a new Command) ----
+
+    with_arg : String -> Command -> Command;
+    with_arg = |a, c| c.mod_args(|xs| xs.push_back(a));
+
+    with_args : Array String -> Command -> Command;
+    with_args = |extra, c| c.mod_args(|xs| xs.append(extra));
+
+    // Add a single env variable on top of the current setting.
+    with_env : String -> String -> Command -> Command;
+    with_env = |key, value, c| c.mod_env(EnvSetting::add((key, value)));
+
+    with_env_setting : EnvSetting -> Command -> Command;
+    with_env_setting = |e, c| c.set_env(e);
+
+    with_cwd : String -> Command -> Command;
+    with_cwd = |dir, c| c.set_cwd(some(dir));
+
+    with_stdin : Stdio -> Command -> Command;
+    with_stdin = |s, c| c.set_stdin(s);
+
+    with_stdout : Stdio -> Command -> Command;
+    with_stdout = |s, c| c.set_stdout(s);
+
+    with_stderr : Stdio -> Command -> Command;
+    with_stderr = |s, c| c.set_stderr(s);
+
+    // ---- execution ----
+
+    // Start the process without waiting. Pipe streams become `IOHandle`s
+    // on the returned `Child`. A spawn failure (e.g. program not found)
+    // surfaces as an `IOFail` error.
+    spawn : Command -> IOFail Child;
+    spawn = |cmd| (
+        let cwd_str = match cmd.@cwd { some(d) => d, none() => "" };
+        let env = cmd.@env;
+        let env_strs = env.EnvSetting::pairs.to_iter
+            .map(|kv| kv.@0 + "=" + kv.@1).to_array;
+        // One flat buffer: 5 fixed strings, then args, then env entries.
+        let fixed = [
+            cmd.@program,
+            cwd_str,
+            cmd.@stdin.Stdio::path,
+            cmd.@stdout.Stdio::path,
+            cmd.@stderr.Stdio::path
+        ];
+        let bufs = Internal::join_nul(fixed.append(cmd.@args).append(env_strs));
+        let argc = cmd.@args.@size.c_int;
+        let envc = env_strs.@size.c_int;
+        let env_inherit = env.EnvSetting::inherit_flag.c_int;
+        // action codes + append flags
+        let in_a = cmd.@stdin.Stdio::action_code.c_int;
+        let out_a = cmd.@stdout.Stdio::action_code.c_int;
+        let err_a = cmd.@stderr.Stdio::action_code.c_int;
+        let in_app = (if cmd.@stdin.Stdio::append { 1 } else { 0 }).c_int;
+        let out_app = (if cmd.@stdout.Stdio::append { 1 } else { 0 }).c_int;
+        let err_app = (if cmd.@stderr.Stdio::append { 1 } else { 0 }).c_int;
+        // out4: [pid, stdin_fd, stdout_fd, stderr_fd]
+        let out4 = Array::fill(4, 0_I64);
+        let (out4, rc) = *(
+            bufs.borrow_boxed_io(|bp|
+                out4.mutate_boxed_io(|op|
+                    Ffi::fix_proc_spawn(
+                        bp, argc, envc, env_inherit,
+                        in_a, in_app, out_a, out_app, err_a, err_app, op)
+                )
+            )
+        ).lift;
+        if rc.i64 != 0 {
+            let errnum = *Ffi::last_errno.lift;
+            throw $ *Ffi::proc_error_string("spawn " + cmd.@program, errnum).lift
+        };
+        let pid = out4.@(0);
+        // bridge parent-side pipe fds into IOHandles (write for stdin,
+        // read for stdout/stderr); non-pipe streams get `none`.
+        let stdin_h = *(if cmd.@stdin.Stdio::action_code == 1 {
+            Internal::fd_to_handle(out4.@(1).i32, "w").map(some)
+        } else { pure(none()) });
+        let stdout_h = *(if cmd.@stdout.Stdio::action_code == 1 {
+            Internal::fd_to_handle(out4.@(2).i32, "r").map(some)
+        } else { pure(none()) });
+        let stderr_h = *(if cmd.@stderr.Stdio::action_code == 1 {
+            Internal::fd_to_handle(out4.@(3).i32, "r").map(some)
+        } else { pure(none()) });
+        pure $ Child {
+            pid : pid,
+            stdin : stdin_h,
+            stdout : stdout_h,
+            stderr : stderr_h
+        }
+    );
+
+    // Run to completion, reap, return only the exit status.
+    status : Command -> IOFail ExitStatus;
+    status = |cmd| (
+        let child = *spawn(cmd);
+        child.Child::wait
+    );
+
+    // Run to completion with stdout and stderr captured, reap, and return
+    // the collected bytes alongside the exit status. stdout/stderr are
+    // forced to `pipe` regardless of the builder's settings.
+    //
+    // v0.1 limitation: stdout is drained fully, then stderr. A child that
+    // emits enough to fill the stderr pipe buffer while we are still
+    // draining stdout could deadlock; revisit with concurrent draining.
+    output : Command -> IOFail Output;
+    output = |cmd| (
+        let cmd = cmd.with_stdout(Stdio::pipe()).with_stderr(Stdio::pipe());
+        let child = *spawn(cmd);
+        let (out_h, child) = child.take_stdout;
+        let (err_h, child) = child.take_stderr;
+        let out_bytes = *_drain(out_h);
+        let err_bytes = *_drain(err_h);
+        let st = *child.Child::wait;
+        pure $ Output {
+            status : st,
+            stdout : out_bytes,
+            stderr : err_bytes
+        }
+    );
+
+    // Read a captured stream to EOF and close it. `none` yields empty.
+    _drain : Option IOHandle -> IOFail (Array U8);
+    _drain = |h_opt| match h_opt {
+        none() => pure $ [],
+        some(h) => (
+            let bytes = *Io::read_to_end(_max_capture, h);
+            let _ = *Std::IO::close_file(h).lift;
+            pure $ bytes
+        )
+    };
+
+}

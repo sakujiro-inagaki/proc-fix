@@ -1,0 +1,48 @@
+// Smoke example: run a command and print what it produced.
+//
+//     fix run -f examples/run_cmd.fix --allow-preliminary-commands -- echo hello
+//     fix run -f examples/run_cmd.fix --allow-preliminary-commands -- ls -la /tmp
+//     fix run -f examples/run_cmd.fix --allow-preliminary-commands -- false
+//
+// The first program argument is the command; the rest are its args. The
+// command's stdout/stderr are captured and printed, followed by its exit
+// status. Exits non-zero if the child did not exit successfully.
+module Main;
+
+import Yaynu.Proc;
+import Yaynu.Proc.Command;
+import Yaynu.Proc.Child;
+
+_bytes_to_string : Array U8 -> String;
+_bytes_to_string = |bytes| String::_unsafe_from_c_str(bytes.push_back(0_U8));
+
+main : IO ();
+main = (
+    let args = *get_args;
+    // args.@(0) is this program's own path; the command starts at index 1.
+    if args.@size < 2 {
+        eprintln("usage: run_cmd <command> [args...]")
+    };
+    let program = args.@(1);
+    let rest = args.get_sub(2, args.@size);
+
+    let result = *do {
+        let out = *Command::make(program).with_args(rest).output;
+        let _ = *print(_bytes_to_string(out.@stdout)).lift;
+        let _ = *eprint(_bytes_to_string(out.@stderr)).lift;
+        let _ = *eprintln("[exit: " + out.@status.to_string + "]").lift;
+        pure $ out.@status
+    }.to_result;
+
+    match result {
+        err(msg) => eprintln("run_cmd: " + msg),
+        ok(status) => (
+            if status.ExitStatus::is_success {
+                pure()
+            } else {
+                // Mirror the child's failure with a non-zero exit.
+                exit(1)
+            }
+        )
+    }
+);
